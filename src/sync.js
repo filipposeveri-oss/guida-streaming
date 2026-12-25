@@ -91,16 +91,9 @@ async function getProviders() {
 // Scarica l'intero catalogo di ogni piattaforma (TMDB restituisce al massimo 500 pagine da 20 titoli).
 async function getCatalog(providers) {
   const items = new Map();
-  let failed = 0, requests = 0;
+  let failed = 0;
 
-  // asc: stessa lista in ordine inverso, per i cataloghi oltre il limite di 10.000 titoli di TMDB (vedi sotto)
-  const fetchPage = async (p, type, page, asc = false, total = 0) => {
-    const params = { watch_region: config.region, with_watch_providers: p.id,
-      with_watch_monetization_types: 'flatrate|free|ads', language: config.language,
-      include_adult: 'false', sort_by: asc ? 'popularity.asc' : 'popularity.desc', page };
-    let d;
-    try { d = await tmdb('/discover/' + type, params); requests++; }
-    catch (err) { if (err.status === 401) throw err; failed++; return null; }
+  const add = (p, type, d, page, offset, asc, total) => {
     d.results.forEach((r, i) => {
       const key = `${type}:${r.id}`;
       let it = items.get(key);
@@ -113,39 +106,63 @@ async function getCatalog(providers) {
       }
       it.providers.add(p.id);
       const pos = (page - 1) * 20 + i;
-      it.rank = Math.min(it.rank, asc ? Math.max(0, total - 1 - pos) : pos);
+      // il rank (ordine "Più visti") vale solo per la lista completa; i blocchi per anno non lo toccano
+      if (offset === 0) it.rank = Math.min(it.rank, asc ? Math.max(0, total - 1 - pos) : pos);
       it.popularity = Math.max(it.popularity, r.popularity || 0);
     });
-    return d;
+  };
+  const fetchPage = async (p, type, page, extra = {}) => {
+    const params = { watch_region: config.region, with_watch_providers: p.id,
+      with_watch_monetization_types: 'flatrate|free|ads', language: config.language,
+      include_adult: 'false', sort_by: 'popularity.desc', page, ...extra };
+    try { return await tmdb('/discover/' + type, params); }
+    catch (err) { if (err.status === 401) throw err; failed++; return null; }
+  };
+  const fetchAll = async (p, type, extra, first, offset = 0) => {
+    const pages = Math.min(first.total_pages || 0, config.maxPages, 500);
+    const asc = extra.sort_by === 'popularity.asc';
+    add(p, type, first, 1, offset, asc, first.total_results);
+    const list = []; for (let page = 2; page <= pages; page++) list.push(page);
+    await pool(list, 10, async (page) => { const d = await fetchPage(p, type, page, extra); if (d) add(p, type, d, page, offset, asc, first.total_results); });
   };
 
-  // 1) prima pagina di ogni piattaforma e tipo, per sapere quante pagine ci sono
-  const firsts = [];
-  for (const p of providers) for (const type of ['movie', 'tv']) firsts.push({ p, type });
-  const totals = await pool(firsts, 8, async (j) => {
-    const d = await fetchPage(j.p, j.type, 1);
-    const results = d?.total_results || 0, pages = Math.min(d?.total_pages || 0, config.maxPages, 500);
-    // TMDB non va oltre la pagina 500 (10.000 titoli). Per i cataloghi più grandi scarico anche
-    // la stessa lista in ordine inverso, quanto basta a coprire i titoli rimasti fuori (fino a 20.000).
-    const ascPages = config.maxPages >= 500 && results > 10000
-      ? Math.min(500, Math.ceil((results - 10000) / 20) + 5) : 0;
-    return { ...j, pages, results, ascPages };
-  });
-  for (const t of totals) log(`  ${t.p.name} · ${t.type === 'movie' ? 'film' : 'serie'}: ${t.results} titoli, ${t.pages} pagine` +
-    (t.ascPages ? ` + ${t.ascPages} in ordine inverso (catalogo oltre il limite di TMDB)` : ''));
+  // TMDB non va oltre la pagina 500 (10.000 titoli). Un catalogo più grande viene diviso per anno di uscita
+  // in blocchi sotto i 10.000, dimezzando l'intervallo finché serve, scaricati in ordine alfabetico; i titoli senza data vengono presi
+  // dalla stessa lista in ordine inverso.
+  const dateKey = (type) => (type === 'movie' ? 'primary_release_date' : 'first_air_date');
+  const fetchByYears = async (p, type, y1, y2) => {
+    const k = dateKey(type);
+    // ordine alfabetico: stabile tra una pagina e l'altra, a differenza della popolarità (molti titoli a pari merito)
+    const extra = { [`${k}.gte`]: y1 ? `${y1}-01-01` : undefined, [`${k}.lte`]: `${y2}-12-31`,
+      sort_by: type === 'movie' ? 'original_title.asc' : 'original_name.asc' };
+    const first = await fetchPage(p, type, 1, extra);
+    if (!first) return;
+    if (first.total_results > 10000 && (y1 ? y2 > y1 : true)) {
+      const lo = y1 || 1900, mid = Math.floor((lo + y2) / 2);
+      await fetchByYears(p, type, y1, mid);
+      await fetchByYears(p, type, mid + 1, y2);
+      return;
+    }
+    await fetchAll(p, type, extra, first, 1);
+  };
 
-  // 2) tutte le altre pagine
-  const rest = [];
-  for (const t of totals) {
-    for (let page = 2; page <= t.pages; page++) rest.push({ ...t, page });
-    for (let page = 1; page <= t.ascPages; page++) rest.push({ ...t, page, asc: true });
-  }
-  log(`Catalogo: ${rest.length + firsts.length} richieste a TMDB per ${providers.length} piattaforme`);
-  await pool(rest, 10, (j) => fetchPage(j.p, j.type, j.page, j.asc, j.results));
-  for (const t of totals) if (t.results > 10000) {
-    const got = [...items.values()].filter((it) => it.type === t.type && it.providers.has(t.p.id)).length;
-    log(`  ${t.p.name} · ${t.type === 'movie' ? 'film' : 'serie'}: scaricati ${got} di ${t.results}`);
-  }
+  const jobs = [];
+  for (const p of providers) for (const type of ['movie', 'tv']) jobs.push({ p, type });
+  const thisYear = new Date().getFullYear() + 1;
+  await pool(jobs, 3, async ({ p, type }) => {
+    const first = await fetchPage(p, type, 1);
+    if (!first) return;
+    const total = first.total_results || 0, label = `${p.name} · ${type === 'movie' ? 'film' : 'serie'}`;
+    await fetchAll(p, type, {}, first);
+    if (total > 10000 && config.maxPages >= 500) {
+      await fetchByYears(p, type, null, thisYear);
+      const ascFirst = await fetchPage(p, type, 1, { sort_by: 'popularity.asc' });
+      if (ascFirst) await fetchAll(p, type, { sort_by: 'popularity.asc' },
+        { ...ascFirst, total_pages: Math.min(ascFirst.total_pages, Math.ceil((total - 10000) / 20) + 10) });
+      const got = [...items.values()].filter((it) => it.type === type && it.providers.has(p.id)).length;
+      log(`  ${label}: ${total} titoli, oltre il limite di TMDB: scaricati ${got} dividendo per anno`);
+    } else log(`  ${label}: ${total} titoli`);
+  });
 
   if (failed) log(`Attenzione: ${failed} pagine di catalogo non scaricate, i titoli relativi mancano in questo giro`);
   return items;
