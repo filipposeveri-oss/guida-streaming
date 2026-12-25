@@ -79,7 +79,12 @@ async function getProviders() {
   const clean = all.filter((p) => !EXCLUDE.test(p.name));
   const pref = clean.filter((p) => prefIndex(p) < Infinity).sort((a, b) => prefIndex(a) - prefIndex(b));
   const rest = clean.filter((p) => prefIndex(p) === Infinity);
-  return [...pref, ...rest].slice(0, config.providerLimit);
+  const chosen = [...pref, ...rest].slice(0, config.providerLimit);
+  const ids = new Set(chosen.map((p) => p.id));
+  getProviders.excluded = all.filter((p) => !ids.has(p.id)).map(({ id, name }) => ({ id, name }));
+  log(`Piattaforme italiane non incluse (${getProviders.excluded.length}): ` +
+    getProviders.excluded.map((p) => `${p.name} (${p.id})`).join(', '));
+  return chosen;
 }
 
 // ---------- catalogo ----------
@@ -88,10 +93,11 @@ async function getCatalog(providers) {
   const items = new Map();
   let failed = 0, requests = 0;
 
-  const fetchPage = async (p, type, page) => {
+  // asc: stessa lista in ordine inverso, per i cataloghi oltre il limite di 10.000 titoli di TMDB (vedi sotto)
+  const fetchPage = async (p, type, page, asc = false, total = 0) => {
     const params = { watch_region: config.region, with_watch_providers: p.id,
       with_watch_monetization_types: 'flatrate|free|ads', language: config.language,
-      include_adult: 'false', sort_by: 'popularity.desc', page };
+      include_adult: 'false', sort_by: asc ? 'popularity.asc' : 'popularity.desc', page };
     let d;
     try { d = await tmdb('/discover/' + type, params); requests++; }
     catch (err) { if (err.status === 401) throw err; failed++; return null; }
@@ -106,7 +112,8 @@ async function getCatalog(providers) {
         items.set(key, it);
       }
       it.providers.add(p.id);
-      it.rank = Math.min(it.rank, (page - 1) * 20 + i);
+      const pos = (page - 1) * 20 + i;
+      it.rank = Math.min(it.rank, asc ? Math.max(0, total - 1 - pos) : pos);
       it.popularity = Math.max(it.popularity, r.popularity || 0);
     });
     return d;
@@ -117,15 +124,28 @@ async function getCatalog(providers) {
   for (const p of providers) for (const type of ['movie', 'tv']) firsts.push({ p, type });
   const totals = await pool(firsts, 8, async (j) => {
     const d = await fetchPage(j.p, j.type, 1);
-    return { ...j, pages: Math.min(d?.total_pages || 0, config.maxPages, 500), results: d?.total_results || 0 };
+    const results = d?.total_results || 0, pages = Math.min(d?.total_pages || 0, config.maxPages, 500);
+    // TMDB non va oltre la pagina 500 (10.000 titoli). Per i cataloghi più grandi scarico anche
+    // la stessa lista in ordine inverso, quanto basta a coprire i titoli rimasti fuori (fino a 20.000).
+    const ascPages = config.maxPages >= 500 && results > 10000
+      ? Math.min(500, Math.ceil((results - 10000) / 20) + 5) : 0;
+    return { ...j, pages, results, ascPages };
   });
-  for (const t of totals) log(`  ${t.p.name} · ${t.type === 'movie' ? 'film' : 'serie'}: ${t.results} titoli, ${t.pages} pagine`);
+  for (const t of totals) log(`  ${t.p.name} · ${t.type === 'movie' ? 'film' : 'serie'}: ${t.results} titoli, ${t.pages} pagine` +
+    (t.ascPages ? ` + ${t.ascPages} in ordine inverso (catalogo oltre il limite di TMDB)` : ''));
 
   // 2) tutte le altre pagine
   const rest = [];
-  for (const t of totals) for (let page = 2; page <= t.pages; page++) rest.push({ ...t, page });
+  for (const t of totals) {
+    for (let page = 2; page <= t.pages; page++) rest.push({ ...t, page });
+    for (let page = 1; page <= t.ascPages; page++) rest.push({ ...t, page, asc: true });
+  }
   log(`Catalogo: ${rest.length + firsts.length} richieste a TMDB per ${providers.length} piattaforme`);
-  await pool(rest, 10, (j) => fetchPage(j.p, j.type, j.page));
+  await pool(rest, 10, (j) => fetchPage(j.p, j.type, j.page, j.asc, j.results));
+  for (const t of totals) if (t.results > 10000) {
+    const got = [...items.values()].filter((it) => it.type === t.type && it.providers.has(t.p.id)).length;
+    log(`  ${t.p.name} · ${t.type === 'movie' ? 'film' : 'serie'}: scaricati ${got} di ${t.results}`);
+  }
 
   if (failed) log(`Attenzione: ${failed} pagine di catalogo non scaricate, i titoli relativi mancano in questo giro`);
   return items;
@@ -232,6 +252,7 @@ export async function runSync() {
     region: config.region,
     ratings: { pending: r.pending, note: r.stop || null },
     providers: providers.map(({ id, name, logo }) => ({ id, name, logo })),
+    excluded: (getProviders.excluded || []).map((p) => p.name),
     categories: CATS.map(({ id, name }) => ({ id, name })),
     // Chiavi brevi per contenere il peso del file; la trama è nei file trame/<n>.json
     items: sorted.map((it) => {

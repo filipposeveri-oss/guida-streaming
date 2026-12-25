@@ -193,6 +193,7 @@ dialog::backdrop{background:rgb(0 0 0 / .5)}
   <footer>
     Disponibilità per l'Italia fornita da JustWatch tramite TMDB. Voti IMDb e Rotten Tomatoes forniti da OMDb.
     Questo prodotto usa l'API di TMDB ma non è approvato né certificato da TMDB.
+    <span id="excluded"></span>
   </footer>
 </div>
 
@@ -209,6 +210,9 @@ const store={get(k,d){try{const v=localStorage.getItem(k);return v==null?d:JSON.
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtInt=n=>n==null?'':n.toLocaleString('it-IT');
+// Ricerca senza accenti, apostrofi e punteggiatura: "Pinocchio di Guillermo del Toro" = "pinocchio guillermo"
+const fold=t=>(t||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+const matchQ=(it,q)=>{if(!q)return true;if(!it._f)it._f=fold(it.t)+' | '+fold(it.o);return q.split(' ').every(w=>it._f.includes(w))};
 const titoli=n=>n===1?'1 titolo':`${fmtInt(n)} titoli`;
 const ICON_SAVE=on=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h12v18l-6-4.5L6 21z" fill="${on?'currentColor':'none'}" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>`;
 
@@ -385,6 +389,7 @@ async function load(){
     const when=new Date(d.generatedAt);
     $('#sub').textContent=`Cataloghi italiani di film e serie con i voti di IMDb e Rotten Tomatoes · aggiornato ${when.toLocaleDateString('it-IT',{day:'numeric',month:'long'})} alle ${when.toLocaleTimeString('it-IT',{hour:'2-digit',minute:'2-digit'})}`;
     if(d.ratings&&d.ratings.pending>0) banner(`I voti di ${fmtInt(d.ratings.pending)} titoli arriveranno nei prossimi aggiornamenti notturni.`);
+    if(d.excluded&&d.excluded.length) $('#excluded').textContent=` Piattaforme non incluse: ${d.excluded.join(', ')}.`;
     pfLoad(); pfCount(); $('#views').hidden=false; $('#bar').hidden=false; renderChips();
     const linked=syncFromHash(); pfImportFromHash(); renderSync(); render(); if(linked) setView('pf'); syncNow();
   }catch{ $('#status').textContent='Non riesco a caricare il catalogo. Controlla la connessione e ricarica la pagina.' }
@@ -436,7 +441,7 @@ function cardHTML(it){
     <button class="save" type="button" data-save="${it.k}" aria-pressed="${on}" aria-label="${on?'Rimuovi da':'Aggiungi a'} My Portfolio" title="${on?'Rimuovi da':'Aggiungi a'} My Portfolio">${ICON_SAVE(on)}</button></div>`;
 }
 function visible(){
-  const q=S.q.trim().toLowerCase(), pf=S.view==='pf';
+  const q=fold(S.q), pf=S.view==='pf';
   const arr=(pf?pfItems():S.items).filter(it=>{
     if(pf&&S.seen!=='all'&&(S.seen==='seen')!==!!it._s) return false;
     if(!pf&&!it.pr.some(id=>S.sel.has(id))) return false;
@@ -444,7 +449,7 @@ function visible(){
     if(S.cat!=='all'&&!it.gone&&!it.c.includes(S.cat)) return false;
     if(S.minImdb>0&&!it.gone&&!(it.im>=S.minImdb)) return false;
     if(S.minIdx>0&&!it.gone&&!(idx(it)>=S.minIdx)) return false;
-    if(q&&!it.t.toLowerCase().includes(q)&&!(it.o||'').toLowerCase().includes(q)) return false;
+    if(!matchQ(it,q)) return false;
     return true});
   const n=(v)=>v==null?-1:v;
   if(S.sort==='idx') arr.sort((a,b)=>n(idx(b))-n(idx(a))||n(b.iv)-n(a.iv));
@@ -472,7 +477,14 @@ function render(){
     :(pf&&!Object.keys(S.pf).length
       ?`<div class="empty"><h2>My Portfolio è vuoto</h2><p>Nel catalogo tocca l'icona del segnalibro su una locandina, oppure "Aggiungi a My Portfolio" nella scheda di un titolo. Lo ritrovi qui, diviso per piattaforma o per categoria.</p></div>`
       :`<div class="empty"><h2>Nessun titolo con questi filtri</h2><p>${pf?'Prova a passare da "Da vedere" a "Tutti", cambiare categoria o abbassare il voto minimo.':'Prova ad aggiungere piattaforme, cambiare categoria o abbassare il voto minimo.'}</p></div>`);
-  $('#status').textContent=pf?`${titoli(arr.length)} in My Portfolio`:titoli(arr.length);
+  const st=$('#status'); st.textContent=pf?`${titoli(arr.length)} in My Portfolio`:titoli(arr.length);
+  // In ricerca, segnala i titoli che corrispondono ma sono su piattaforme non selezionate
+  const q=fold(S.q);
+  if(!pf&&q&&S.sel.size<S.data.providers.length){
+    const other=S.items.filter(it=>matchQ(it,q)&&!it.pr.some(id=>S.sel.has(id)));
+    if(other.length){const names=[...new Set(other.flatMap(it=>it.pr))].map(id=>S.prov.get(id)?.name).filter(Boolean);
+      st.insertAdjacentHTML('beforeend',` · <button class="btn" type="button" id="searchAll">${other.length===1?'1 altro titolo':`Altri ${fmtInt(other.length)} titoli`} su ${esc(names.slice(0,3).join(', '))}${names.length>3?'…':''}: mostra</button>`)}
+  }
 }
 function renderChips(){
   $('#provChips').innerHTML=S.data.providers.map(p=>`<button type="button" class="chip" data-prov="${p.id}" aria-pressed="${S.sel.has(p.id)}"><img src="${IMG}w45${p.logo}" alt="">${esc(p.name)}</button>`).join('');
@@ -549,6 +561,7 @@ document.addEventListener('click',e=>{
     if(navigator.clipboard) navigator.clipboard.writeText(v).then(()=>{$('#copyMsg').textContent='Link copiato.'},sel); else sel();
     return}
   if(t.dataset.prov){const id=+t.dataset.prov;S.sel.has(id)?S.sel.delete(id):S.sel.add(id);store.set('gs:sel',[...S.sel]);S.shown.clear();renderChips();render()}
+  else if(t.id==='searchAll'){S.data.providers.forEach(p=>S.sel.add(p.id));store.set('gs:sel',[...S.sel]);S.shown.clear();renderChips();render()}
   else if(t.dataset.cat){S.cat=t.dataset.cat;S.shown.clear();renderChips();render()}
   else if(t.dataset.more){S.shown.set(t.dataset.more,(S.shown.get(t.dataset.more)||STEP)+MORE);render()}
   else if(t.dataset.less){S.shown.delete(t.dataset.less);render();document.querySelector(`[data-group="${t.dataset.less}"]`)?.scrollIntoView({block:'start'})}
