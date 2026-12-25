@@ -9,7 +9,7 @@ import { config } from './config.js';
 import { CATS, catsFor } from './categories.js';
 
 // Ordine di preferenza; i nomi vengono confrontati senza spazi, maiuscole e simboli ("Now TV" = "NOW")
-const PREFERRED = ['netflix', 'amazonprimevideo', 'disneyplus', 'appletv', 'appletvplus', 'now', 'nowtv',
+const PREFERRED = ['netflix', 'amazonprimevideo', 'disneyplus', 'hbomax', 'appletv', 'appletvplus', 'now', 'nowtv',
   'raiplay', 'paramountplus', 'mediasetinfinity', 'skygo', 'timvision', 'discoveryplus', 'discovery'];
 const norm = (n) => n.toLowerCase().replace(/\+/g, 'plus').replace(/[^a-z0-9]/g, '');
 const prefIndex = (p) => { const i = PREFERRED.indexOf(norm(p.name)); return i < 0 ? Infinity : i; };

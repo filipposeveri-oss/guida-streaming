@@ -26,7 +26,7 @@ export const config = {
   region: e.REGION || 'IT',
   language: e.LANGUAGE || 'it-IT',
   providers: (e.PROVIDERS || '').split(',').map((s) => +s.trim()).filter(Boolean),
-  providerLimit: int(e.PROVIDER_LIMIT, 12),
+  providerLimit: int(e.PROVIDER_LIMIT, 13),
   maxPages: int(e.MAX_PAGES, 500),        // pagine da 20 titoli per piattaforma e tipo; 500 = catalogo completo
   omdbDailyBudget: int(e.OMDB_DAILY_BUDGET, 900),
   ratingTtlDays: int(e.RATING_TTL_DAYS, 30),        // ricontrollo dei titoli senza ID IMDb
